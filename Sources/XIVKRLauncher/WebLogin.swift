@@ -164,6 +164,11 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         ))
+        userContentController.addUserScript(WKUserScript(
+            source: Self.rootOverscrollScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
         userContentController.add(self, name: "xivkr")
 
         let configuration = WKWebViewConfiguration()
@@ -246,15 +251,19 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
 
     private static let scriptLogger = Logger(subsystem: "land.jiyu.xivkrlauncher", category: "weblogin")
 
-    /// Default-level unified log, also copied to stderr. `Logger.info` is
-    /// hidden from `log stream` unless the stream is started with `--level info`.
+    /// Default-level unified log. `Logger.info` is hidden from `log stream`
+    /// unless the stream is started with `--level info`. The stderr copy is
+    /// debug-only so release builds do not echo page callbacks to the user's
+    /// terminal or console.
     private static func trace(_ line: String) {
         scriptLogger.notice("\(line, privacy: .public)")
+        #if DEBUG
         FileHandle.standardError.write(Data((line + "\n").utf8))
+        #endif
     }
 
     private func handle(name: String, args: [Any]) {
-        Self.trace("callback \(name) args=\(Self.describeScriptArgs(args))")
+        Self.trace("callback \(name) args=\(Self.describeScriptArgs(name, args))")
         switch name {
         case "GetDataReady":
             appStartData()
@@ -544,44 +553,39 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         let updateText = now - lastPatchTextUpdate >= 1
         if updateText { lastPatchTextUpdate = now }
 
-        let current = Self.formatBytes(progress.downloaded)
-        let fileTotal = Self.formatBytes(progress.fileSize)
-        let overall = Self.formatBytes(progress.downloadedTotal)
-        let overallTotal = Self.formatBytes(progress.totalSize)
-        let speed = patchBytesPerSecond > 0
-            ? " · \(Self.formatBytes(Int64(patchBytesPerSecond)))/s"
-            : ""
-        // Keep both values in the official launcher status area.  volume01
-        // is the current file/download speed; volume02 is the total bytes and
-        // percentage. Do not create a native overlay for normal progress.
-        let currentStatus = Self.javascriptString(updateText
-            ? "\(progress.fileName) · \(current) / \(fileTotal)\(speed)"
-            : "\(current) / \(fileTotal)")
-        let percentText = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), percent)
-        let totalStatus = Self.javascriptString(updateText
-            ? "전체 \(overall) / \(overallTotal) · \(percentText)%"
-            : "전체 \(overall) / \(overallTotal)")
         // The official page renders this value as the large percentage.
         // Truncate instead of rounding so it never shows 100% before all
         // bytes have actually arrived.
         let progressValue = String(Int(percent))
+        let remaining = max(progress.totalSize - progress.downloadedTotal, 0)
+        let metricsArguments = [
+            Self.patchSizeText(progress.downloadedTotal),
+            Self.patchSizeText(progress.totalSize),
+            Self.patchRemainingTimeText(remainingBytes: remaining, bytesPerSecond: patchBytesPerSecond),
+            "\(progress.index)/\(progress.total)",
+            "(\(Self.patchSizeText(Int64(patchBytesPerSecond), separator: ""))/초)",
+        ].map(Self.javascriptString)
         let script = """
         (() => {
           const percent = __XIVKR_PERCENT__;
-          const currentStatus = __XIVKR_CURRENT_STATUS__;
-          const totalStatus = __XIVKR_TOTAL_STATUS__;
           try { if (typeof AppPatchProgress === 'function') AppPatchProgress(percent); } catch (_) {}
           if (__XIVKR_UPDATE_TEXT__) {
-            try { if (typeof AppPatchDownloadStatus === 'function') AppPatchDownloadStatus(currentStatus); } catch (_) {}
-            try { if (typeof AppPatchInfo === 'function') AppPatchInfo(totalStatus); } catch (_) {}
+            try {
+              if (typeof AppPatchMetrics === 'function') {
+                AppPatchMetrics(__XIVKR_CUR__, __XIVKR_TOTAL__, __XIVKR_REMAIN__, __XIVKR_FILES__, __XIVKR_SPEED__, 1);
+              }
+            } catch (_) {}
           }
           return true;
         })();
         """
         .replacingOccurrences(of: "__XIVKR_PERCENT__", with: progressValue)
-        .replacingOccurrences(of: "__XIVKR_CURRENT_STATUS__", with: currentStatus)
-        .replacingOccurrences(of: "__XIVKR_TOTAL_STATUS__", with: totalStatus)
         .replacingOccurrences(of: "__XIVKR_UPDATE_TEXT__", with: updateText ? "true" : "false")
+        .replacingOccurrences(of: "__XIVKR_CUR__", with: metricsArguments[0])
+        .replacingOccurrences(of: "__XIVKR_TOTAL__", with: metricsArguments[1])
+        .replacingOccurrences(of: "__XIVKR_REMAIN__", with: metricsArguments[2])
+        .replacingOccurrences(of: "__XIVKR_FILES__", with: metricsArguments[3])
+        .replacingOccurrences(of: "__XIVKR_SPEED__", with: metricsArguments[4])
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
@@ -610,12 +614,13 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
 
     private func resizeForLauncher() {
         let visible = (parent.screen ?? NSScreen.main)?.visibleFrame.insetBy(dx: 24, dy: 24)
-            ?? NSRect(x: 0, y: 0, width: 1360, height: 850)
-        let width = min(CGFloat(1360), visible.width)
-        let height = min(CGFloat(850), visible.height)
-        let size = NSSize(width: max(460, width), height: max(760, height))
+            ?? NSRect(origin: .zero, size: officialLauncherContentSize)
+        let size = NSSize(
+            width: min(officialLauncherContentSize.width, visible.width),
+            height: min(officialLauncherContentSize.height, visible.height)
+        )
         restoreFrame = nil
-        parent.contentMinSize = NSSize(width: min(size.width, 1360), height: min(size.height, 850))
+        parent.contentMinSize = size
         parent.setContentSize(size)
         parent.setFrameOrigin(NSPoint(x: visible.midX - parent.frame.width / 2, y: visible.midY - parent.frame.height / 2))
     }
@@ -819,6 +824,18 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
 
     // MARK: Script source
 
+    /// Keeps the document itself from rubber-banding on trackpad. The page's
+    /// fixed-size `.wrap` fits the window, so there is no real scroll range to
+    /// bounce into. Only html/body are targeted; inner scroll areas keep their
+    /// normal overscroll behavior.
+    private static let rootOverscrollScript = """
+    (() => {
+      const style = document.createElement('style');
+      style.textContent = 'html, body { overscroll-behavior: none; }';
+      (document.head || document.documentElement).appendChild(style);
+    })();
+    """
+
     private func bridgeScript() -> String {
         let installPath = windowsGamePath.lowercased().hasSuffix("\\game")
             ? String(windowsGamePath.dropLast(5))
@@ -961,40 +978,69 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         return String(encoded.dropFirst().dropLast())
     }
 
-    private static func formatBytes(_ value: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: max(0, value), countStyle: .file)
+    /// Formats a size the way the official page parses it, e.g. "12.34 MB".
+    /// Not ByteCountFormatter: its decimal separator follows the user's locale,
+    /// and the page only accepts '.'. Values under 1 MB are shown in KB.
+    nonisolated static func patchSizeText(_ bytes: Int64, separator: String = " ") -> String {
+        let value = Double(max(bytes, 0))
+        let units: [(name: String, size: Double)] = [("GB", 1_073_741_824), ("MB", 1_048_576)]
+        let (unit, divisor) = units.first(where: { value >= $0.size }).map { ($0.name, $0.size) } ?? ("KB", 1024)
+        let number = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), value / divisor)
+        return number + separator + unit
     }
 
-    /// Shape of a page callback. String values that look like a game session
-    /// are replaced with a length marker so the unified log never stores one.
-    private static func describeScriptArgs(_ args: [Any]) -> String {
-        let text = "[" + args.map(describeScriptValue).joined(separator: ", ") + "]"
+    /// "HH:MM:SS" for the time left at the current speed, capped at 99:59:59.
+    /// The page's regex only reads two digits per field, so larger values
+    /// would not display.
+    nonisolated static func patchRemainingTimeText(remainingBytes: Int64, bytesPerSecond: Double) -> String {
+        guard bytesPerSecond > 0 else { return "00:00:00" }
+        let maxSeconds = 99 * 3600 + 59 * 60 + 59
+        let seconds = min(Double(max(remainingBytes, 0)) / bytesPerSecond, Double(maxSeconds))
+        let total = Int(seconds)
+        func pad(_ value: Int) -> String { value < 10 ? "0\(value)" : "\(value)" }
+        return "\(pad(total / 3600)):\(pad(total % 3600 / 60)):\(pad(total % 60))"
+    }
+
+    /// Callbacks whose numeric and boolean arguments may be logged as values.
+    /// Everything else is logged by shape only: the page proxies every
+    /// `window.external` call, so any argument can carry a game session token.
+    nonisolated static let valueLoggedCallbacks: Set<String> = [
+        "SetTheme", "SetBackgroundImage", "SetCloseButtonMode", "SetStartButtonMode",
+        "SetCloseButtonFirstClicked", "SetLicenseAgreement",
+    ]
+
+    nonisolated static func describeScriptArgs(_ name: String, _ args: [Any]) -> String {
+        let showValues = valueLoggedCallbacks.contains(name)
+        let text = "[" + args.map { describeScriptValue($0, showValues: showValues) }.joined(separator: ", ") + "]"
         guard text.count > 512 else { return text }
         return String(text.prefix(512)) + "…"
     }
 
-    private static func describeScriptValue(_ value: Any) -> String {
+    nonisolated static func describeScriptValue(_ value: Any, showValues: Bool) -> String {
         if value is NSNull { return "null" }
-        if let value = value as? String {
-            if isPlausibleToken(value) { return "<token len=\(value.count)>" }
-            let cleaned = String(value.unicodeScalars.filter { scalar in
-                scalar == "\n" || scalar == "\r" || scalar == "\t" || scalar.value >= 0x20
-            }.map(Character.init))
-            guard cleaned.count <= 80 else { return "<string len=\(value.count)>" }
-            return "\"\(cleaned)\""
+        if let value = value as? String { return "string(len=\(value.count))" }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return showValues ? (number.boolValue ? "true" : "false") : "bool"
+            }
+            return showValues ? number.stringValue : "number"
         }
-        if let value = value as? Bool { return value ? "true" : "false" }
-        if let value = value as? NSNumber { return value.stringValue }
         if let value = value as? [String: Any] {
-            let body = value.keys.sorted().map { key in
-                "\(key): \(describeScriptValue(value[key] ?? NSNull()))"
-            }.joined(separator: ", ")
-            return "{\(body)}"
+            let keys = value.keys.sorted().map { isSafeKeyName($0) ? $0 : "<redacted-key>" }
+            return "object(keys=\(value.count): \(keys.joined(separator: ", ")))"
         }
-        if let value = value as? [Any] {
-            return "[" + value.map(describeScriptValue).joined(separator: ", ") + "]"
-        }
+        if let value = value as? [Any] { return "array(len=\(value.count))" }
         return String(describing: type(of: value))
+    }
+
+    /// Key names are shown only when they look like identifiers, so a
+    /// token used as a key is never written to the log.
+    nonisolated static func isSafeKeyName(_ key: String) -> Bool {
+        guard (1...32).contains(key.count) else { return false }
+        return key.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "a" && scalar <= "z") || (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "0" && scalar <= "9") || scalar == "_"
+        }
     }
 
     private static func isPlausibleToken(_ token: String) -> Bool {

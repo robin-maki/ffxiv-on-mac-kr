@@ -12,6 +12,11 @@ struct LauncherProgress: Sendable {
     let totalSize: Int64
 }
 
+/// The official page's uiload.js only lays out without scrolling when the
+/// window fits 1440x872, so both the initial window and the web-login resize
+/// use this one size.
+let officialLauncherContentSize = NSSize(width: 1440, height: 872)
+
 private final class LauncherWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
@@ -140,7 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func buildWindow() {
         window = LauncherWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1440, height: 872),
+            contentRect: NSRect(origin: .zero, size: officialLauncherContentSize),
             styleMask: [.borderless, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
