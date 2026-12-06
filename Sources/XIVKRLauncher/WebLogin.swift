@@ -246,15 +246,19 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
 
     private static let scriptLogger = Logger(subsystem: "land.jiyu.xivkrlauncher", category: "weblogin")
 
-    /// Default-level unified log, also copied to stderr. `Logger.info` is
-    /// hidden from `log stream` unless the stream is started with `--level info`.
+    /// Default-level unified log. `Logger.info` is hidden from `log stream`
+    /// unless the stream is started with `--level info`. The stderr copy is
+    /// debug-only so release builds do not echo page callbacks to the user's
+    /// terminal or console.
     private static func trace(_ line: String) {
         scriptLogger.notice("\(line, privacy: .public)")
+        #if DEBUG
         FileHandle.standardError.write(Data((line + "\n").utf8))
+        #endif
     }
 
     private func handle(name: String, args: [Any]) {
-        Self.trace("callback \(name) args=\(Self.describeScriptArgs(args))")
+        Self.trace("callback \(name) args=\(Self.describeScriptArgs(name, args))")
         switch name {
         case "GetDataReady":
             appStartData()
@@ -980,36 +984,46 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         return "\(pad(total / 3600)):\(pad(total % 3600 / 60)):\(pad(total % 60))"
     }
 
-    /// Shape of a page callback. String values that look like a game session
-    /// are replaced with a length marker so the unified log never stores one.
-    private static func describeScriptArgs(_ args: [Any]) -> String {
-        let text = "[" + args.map(describeScriptValue).joined(separator: ", ") + "]"
+    /// Callbacks whose numeric and boolean arguments may be logged as values.
+    /// Everything else is logged by shape only: the page proxies every
+    /// `window.external` call, so any argument can carry a game session token.
+    nonisolated static let valueLoggedCallbacks: Set<String> = [
+        "SetTheme", "SetBackgroundImage", "SetCloseButtonMode", "SetStartButtonMode",
+        "SetCloseButtonFirstClicked", "SetLicenseAgreement",
+    ]
+
+    nonisolated static func describeScriptArgs(_ name: String, _ args: [Any]) -> String {
+        let showValues = valueLoggedCallbacks.contains(name)
+        let text = "[" + args.map { describeScriptValue($0, showValues: showValues) }.joined(separator: ", ") + "]"
         guard text.count > 512 else { return text }
         return String(text.prefix(512)) + "…"
     }
 
-    private static func describeScriptValue(_ value: Any) -> String {
+    nonisolated static func describeScriptValue(_ value: Any, showValues: Bool) -> String {
         if value is NSNull { return "null" }
-        if let value = value as? String {
-            if isPlausibleToken(value) { return "<token len=\(value.count)>" }
-            let cleaned = String(value.unicodeScalars.filter { scalar in
-                scalar == "\n" || scalar == "\r" || scalar == "\t" || scalar.value >= 0x20
-            }.map(Character.init))
-            guard cleaned.count <= 80 else { return "<string len=\(value.count)>" }
-            return "\"\(cleaned)\""
+        if let value = value as? String { return "string(len=\(value.count))" }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return showValues ? (number.boolValue ? "true" : "false") : "bool"
+            }
+            return showValues ? number.stringValue : "number"
         }
-        if let value = value as? Bool { return value ? "true" : "false" }
-        if let value = value as? NSNumber { return value.stringValue }
         if let value = value as? [String: Any] {
-            let body = value.keys.sorted().map { key in
-                "\(key): \(describeScriptValue(value[key] ?? NSNull()))"
-            }.joined(separator: ", ")
-            return "{\(body)}"
+            let keys = value.keys.sorted().map { isSafeKeyName($0) ? $0 : "<redacted-key>" }
+            return "object(keys=\(value.count): \(keys.joined(separator: ", ")))"
         }
-        if let value = value as? [Any] {
-            return "[" + value.map(describeScriptValue).joined(separator: ", ") + "]"
-        }
+        if let value = value as? [Any] { return "array(len=\(value.count))" }
         return String(describing: type(of: value))
+    }
+
+    /// Key names are shown only when they look like identifiers, so a
+    /// token used as a key is never written to the log.
+    nonisolated static func isSafeKeyName(_ key: String) -> Bool {
+        guard (1...32).contains(key.count) else { return false }
+        return key.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "a" && scalar <= "z") || (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "0" && scalar <= "9") || scalar == "_"
+        }
     }
 
     private static func isPlausibleToken(_ token: String) -> Bool {
