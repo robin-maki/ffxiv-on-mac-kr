@@ -164,6 +164,11 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         ))
+        userContentController.addUserScript(WKUserScript(
+            source: Self.rootOverscrollScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
         userContentController.add(self, name: "xivkr")
 
         let configuration = WKWebViewConfiguration()
@@ -818,6 +823,18 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
     }
 
     // MARK: Script source
+
+    /// Keeps the document itself from rubber-banding on trackpad. The page's
+    /// fixed-size `.wrap` fits the window, so there is no real scroll range to
+    /// bounce into. Only html/body are targeted; inner scroll areas keep their
+    /// normal overscroll behavior.
+    private static let rootOverscrollScript = """
+    (() => {
+      const style = document.createElement('style');
+      style.textContent = 'html, body { overscroll-behavior: none; }';
+      (document.head || document.documentElement).appendChild(style);
+    })();
+    """
 
     private func bridgeScript() -> String {
         let installPath = windowsGamePath.lowercased().hasSuffix("\\game")
