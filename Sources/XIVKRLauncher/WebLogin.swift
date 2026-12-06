@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import WebKit
 
 private let officialLoginURL = URL(string: "https://newlauncher.ff14.co.kr/")!
@@ -30,7 +31,7 @@ func externalBrowserURL(_ rawURL: URL?) -> URL? {
 /// WKWebView subclass can see them, so the drag target must be a sibling view
 /// placed above the page.
 private final class LauncherDragOverlay: NSView {
-    var trailingControlWidth: CGFloat = 70
+    var trailingControlWidth: CGFloat = 180
 
     override var isOpaque: Bool { false }
 
@@ -84,7 +85,6 @@ private final class PatchProgressCoalescer: @unchecked Sendable {
 /// supplies the documented callbacks, performs the update, and starts Wine.
 @MainActor
 final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, WKScriptMessageHandler {
-    private static let loginContentSize = NSSize(width: 400, height: 690)
     private enum Phase { case idle, checkingVersion, waitingForUpdate, updating, ready, authorizing, launching }
 
     private let parent: NSWindow
@@ -108,6 +108,9 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
     private var patchSpeedTime = Date.timeIntervalSinceReferenceDate
     private var patchBytesPerSecond = 0.0
     private var restoreFrame: NSRect?
+    private let pageDefaults = UserDefaults.standard
+    private var closeButtonMode = 0
+    private var licenseAgreement = 0
 
     var isClosed: Bool { closed }
 
@@ -130,11 +133,13 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         self.cancelUpdate = cancelUpdate
         self.message = message
         super.init()
+        closeButtonMode = savedFlag("xivkr.page.closeButtonMode")
+        licenseAgreement = savedFlag("xivkr.page.licenseAgreement")
     }
 
     func show() {
         if let webView {
-            resizeForLogin()
+            resizeForLauncher()
             parent.contentView = webView
             parent.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -147,7 +152,7 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         updateTask = nil
         patchProgressCoalescer.clear()
         resetPatchSpeed()
-        resizeForLogin()
+        resizeForLauncher()
 
         // Match the official launcher's cookie behavior. The WebView is still
         // navigation-locked to the exact official origin, while its persistent
@@ -221,18 +226,35 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
 
     nonisolated func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         Task { @MainActor [weak self] in
-            guard let self,
-                  message.frameInfo.securityOrigin.protocol.lowercased() == "https",
-                  message.frameInfo.securityOrigin.host.lowercased() == "newlauncher.ff14.co.kr",
-                  message.frameInfo.securityOrigin.port == 0 || message.frameInfo.securityOrigin.port == 443,
-                  let body = message.body as? [String: Any],
+            guard let self else { return }
+            let origin = message.frameInfo.securityOrigin
+            guard origin.protocol.lowercased() == "https",
+                  origin.host.lowercased() == "newlauncher.ff14.co.kr",
+                  origin.port == 0 || origin.port == 443 else {
+                Self.trace("dropped callback origin=\(origin.protocol)://\(origin.host):\(origin.port)")
+                return
+            }
+            guard let body = message.body as? [String: Any],
                   let name = body["name"] as? String,
-                  let args = body["args"] as? [Any] else { return }
+                  let args = body["args"] as? [Any] else {
+                Self.trace("dropped callback unreadable body \(String(describing: type(of: message.body)))")
+                return
+            }
             self.handle(name: name, args: args)
         }
     }
 
+    private static let scriptLogger = Logger(subsystem: "land.jiyu.xivkrlauncher", category: "weblogin")
+
+    /// Default-level unified log, also copied to stderr. `Logger.info` is
+    /// hidden from `log stream` unless the stream is started with `--level info`.
+    private static func trace(_ line: String) {
+        scriptLogger.notice("\(line, privacy: .public)")
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+    }
+
     private func handle(name: String, args: [Any]) {
+        Self.trace("callback \(name) args=\(Self.describeScriptArgs(args))")
         switch name {
         case "GetDataReady":
             appStartData()
@@ -251,7 +273,12 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
             cancelOfficialUpdate()
             phase = .idle
             reloadOfficialPage()
-        case "Close", "LauncherClose":
+        case "SetTheme", "SetBackgroundImage", "SetCloseButtonMode", "SetStartButtonMode", "SetCloseButtonFirstClicked", "SetLicenseAgreement":
+            savePageSetting(args)
+        case "LauncherClose":
+            guard phase == .idle || phase == .ready else { break }
+            if closeButtonMode == 0 { parent.miniaturize(nil) } else { closeWindow() }
+        case "Close":
             if phase == .idle || phase == .ready { closeWindow() }
         case "LauncherLoginClose":
             if phase == .idle { closeWindow() }
@@ -311,12 +338,13 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         let script = """
         (() => {
           if (typeof AppStartData !== 'function') return false;
-          AppStartData(1, '1', '0', __XIVKR_GAME_PATH__, __XIVKR_VERSION__);
+          AppStartData(1, '1', '0', __XIVKR_GAME_PATH__, __XIVKR_VERSION__, __XIVKR_LICENSE__);
           return true;
         })();
         """
         .replacingOccurrences(of: "__XIVKR_GAME_PATH__", with: Self.javascriptString(installPath))
         .replacingOccurrences(of: "__XIVKR_VERSION__", with: Self.javascriptString(launcherVersion))
+        .replacingOccurrences(of: "__XIVKR_LICENSE__", with: licenseAgreement == 1 ? "1" : "0")
         webView.evaluateJavaScript(script) { [weak self] result, error in
             Task { @MainActor [weak self] in
                 guard let self, !self.closed else { return }
@@ -336,14 +364,13 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
             fail("로그인 계정 유형을 확인하지 못했습니다.")
             return
         }
-        guard csiteNo == "0", freeIC == "X", freeTrial != "O" else {
+        guard csiteNo == "0", freeIC == "", freeTrial == "" else {
             LauncherLog.shared.record(.loginUnsupported)
             fail("액토즈 일반 이용권 계정만 지원합니다. 네이버·카카오·PC방·무료 플레이는 지원하지 않습니다.")
             return
         }
         LauncherLog.shared.record(.loginSucceeded)
         phase = .checkingVersion
-        resizeForLauncher()
         checkVersionAndCompleteResize()
     }
 
@@ -587,25 +614,10 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         let width = min(CGFloat(1360), visible.width)
         let height = min(CGFloat(850), visible.height)
         let size = NSSize(width: max(460, width), height: max(760, height))
-        dragOverlay?.trailingControlWidth = 180
         restoreFrame = nil
         parent.contentMinSize = NSSize(width: min(size.width, 1360), height: min(size.height, 850))
         parent.setContentSize(size)
         parent.setFrameOrigin(NSPoint(x: visible.midX - parent.frame.width / 2, y: visible.midY - parent.frame.height / 2))
-    }
-
-    private func resizeForLogin() {
-        let size = Self.loginContentSize
-        dragOverlay?.trailingControlWidth = 70
-        restoreFrame = nil
-        parent.contentMinSize = size
-        parent.setContentSize(size)
-        if let visible = (parent.screen ?? NSScreen.main)?.visibleFrame {
-            parent.setFrameOrigin(NSPoint(
-                x: visible.midX - parent.frame.width / 2,
-                y: visible.midY - parent.frame.height / 2
-            ))
-        }
     }
 
     private func maximizeLauncher() {
@@ -633,7 +645,6 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         updateStarted = false
         patchProgressCoalescer.clear()
         resetPatchSpeed()
-        resizeForLogin()
         webView.load(URLRequest(url: officialLoginURL, cachePolicy: .reloadIgnoringLocalCacheData))
     }
 
@@ -746,18 +757,128 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         }
     }
 
+    // MARK: Page preferences
+
+    private func savedFlag(_ key: String) -> Int {
+        Self.flag(pageDefaults.object(forKey: key)) ?? 0
+    }
+
+    private func savePageSetting(_ args: [Any]) {
+        guard let body = args.first as? [String: Any],
+              let key = body["key"] as? String else { return }
+        switch key {
+        case "theme", "closeButtonMode", "startButtonMode", "closeButtonFirstClicked", "licenseAgreement":
+            guard let flag = Self.flag(body["value"]) else { return }
+            pageDefaults.set(flag, forKey: "xivkr.page.\(key)")
+            if key == "closeButtonMode" { closeButtonMode = flag }
+            if key == "licenseAgreement" { licenseAgreement = flag }
+        case "backgroundImage":
+            guard let index = Self.backgroundIndex(body["value"]) else { return }
+            pageDefaults.set(index, forKey: "xivkr.page.backgroundImage")
+        default:
+            break
+        }
+    }
+
+    private static func flag(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber {
+            let int = number.intValue
+            if int == 0 || int == 1 { return int }
+        }
+        if let text = value as? String, text == "0" || text == "1" { return text == "1" ? 1 : 0 }
+        return nil
+    }
+
+    private static func backgroundIndex(_ value: Any?) -> Int? {
+        let index: Int?
+        if let number = value as? NSNumber, number.doubleValue == Double(number.intValue) {
+            index = number.intValue
+        } else if let text = value as? String, let parsed = Int(text), String(parsed) == text {
+            index = parsed
+        } else {
+            index = nil
+        }
+        guard let index, (0...31).contains(index) else { return nil }
+        return index
+    }
+
+    /// Free gigabytes on the volume that holds the game. The directory may not exist yet.
+    private func remainingDiskSpaceGb() -> Int {
+        var url = standalonePrefixURL(homeURL: FileManager.default.homeDirectoryForCurrentUser)
+            .appendingPathComponent(gameRelativePath, isDirectory: true)
+        while true {
+            if let available = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                .volumeAvailableCapacityForImportantUsage {
+                return Int(max(Int64(0), available) / 1_000_000_000)
+            }
+            let parent = url.deletingLastPathComponent()
+            if parent.path == url.path { return 0 }
+            url = parent
+        }
+    }
+
     // MARK: Script source
 
     private func bridgeScript() -> String {
-        """
+        let installPath = windowsGamePath.lowercased().hasSuffix("\\game")
+            ? String(windowsGamePath.dropLast(5))
+            : windowsGamePath
+        let backgroundImage = Self.backgroundIndex(pageDefaults.object(forKey: "xivkr.page.backgroundImage"))
+        var settings: [String: Any] = [
+            "theme": savedFlag("xivkr.page.theme"),
+            "closeButtonMode": closeButtonMode,
+            "startButtonMode": savedFlag("xivkr.page.startButtonMode"),
+            "gameInstallPath": installPath,
+            "screenMode": "0",
+            "uiScaling": "1",
+            "autoUpdateOnLauncherStart": 0,
+            "multiDownloadMode": 0,
+            "cpuHighPerformanceMode": 0,
+            "errorReportAgreement": 0,
+            "launcherVersion": launcherVersion,
+            "remainingDiskSpaceGb": remainingDiskSpaceGb(),
+            "closeButtonFirstClicked": savedFlag("xivkr.page.closeButtonFirstClicked"),
+            "uiScalingAutoAdjusted": false,
+            "effectiveUiScaling": 1,
+            "firstLoginSucceeded": 1,
+            "integrityCheckInProgress": 0,
+            "os": "",
+            "resolution": "",
+            "licenseAgreement": licenseAgreement,
+        ]
+        settings["backgroundImage"] = backgroundImage ?? NSNull()
+        let settingsJSON: String
+        if let data = try? JSONSerialization.data(withJSONObject: settings),
+           let encoded = String(data: data, encoding: .utf8) {
+            settingsJSON = Self.javascriptString(encoded)
+        } else {
+            settingsJSON = Self.javascriptString("{}")
+        }
+        return """
         (() => {
           const post = (name, args) => {
             try { window.webkit.messageHandlers.xivkr.postMessage({name: name, args: Array.prototype.slice.call(args)}); } catch (_) {}
           };
+          const settingsJSON = __XIVKR_SETTINGS_JSON__;
+          let settings = {};
+          try { settings = JSON.parse(settingsJSON) || {}; } catch (_) {}
+          const rawValue = (args) => {
+            const raw = args.length ? args[0] : undefined;
+            if (raw && typeof raw === 'object') {
+              if (raw.bMode !== undefined) return raw.bMode;
+              if (raw.isAgreement !== undefined) return raw.isAgreement;
+            }
+            return raw;
+          };
+          const flag = (value) => (value === true || value === 1 || value === '1') ? 1 : 0;
+          const save = (name, key, value) => {
+            settings[key] = value;
+            post(name, [{key: key, value: value}]);
+          };
           const bridge = {
             GetDataReady() { post('GetDataReady', arguments); return true; },
             LoginSuccess() {
-              const value = arguments[0] || window.loginCheck;
+              const value = window.loginCheck;
               const text = (key) => value && value[key] != null ? String(value[key]) : '';
               post('LoginSuccess', [{csiteNo: text('csiteNo'), freeIC: text('freeIC'), freeTrial: text('freeTrial')}]);
               return true;
@@ -776,24 +897,62 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
             LauncherLoginHidden() { post('LauncherLoginHidden', arguments); return true; },
             LauncherMaximize() { post('LauncherMaximize', arguments); return true; },
             LauncherRestoreSize() { post('LauncherRestoreSize', arguments); return true; },
-            SetData() { return true; },
-            SetType() { return true; },
-            SetUseDirectX11() { return true; },
-            LauncherLogOut() { post('LauncherLogOut', arguments); return true; }
+            SetData() { post('SetData', arguments); return true; },
+            SetType() { post('SetType', arguments); return true; },
+            SetUseDirectX11() { post('SetUseDirectX11', arguments); return true; },
+            GetAllLauncherSettings() {
+              post('GetAllLauncherSettings', arguments);
+              try {
+                if (typeof AppLauncherSettingsJson === 'function') AppLauncherSettingsJson(JSON.stringify(settings));
+              } catch (_) {}
+              return true;
+            },
+            SetTheme() { save('SetTheme', 'theme', flag(rawValue(arguments))); return true; },
+            SetBackgroundImage() {
+              const raw = arguments[0];
+              const index = typeof raw === 'number' ? raw : Number(raw);
+              if (Number.isInteger(index) && index >= 0 && index <= 31) save('SetBackgroundImage', 'backgroundImage', index);
+              return true;
+            },
+            SetCloseButtonMode() { save('SetCloseButtonMode', 'closeButtonMode', flag(rawValue(arguments))); return true; },
+            SetStartButtonMode() { save('SetStartButtonMode', 'startButtonMode', flag(rawValue(arguments))); return true; },
+            SetCloseButtonFirstClicked() { save('SetCloseButtonFirstClicked', 'closeButtonFirstClicked', flag(rawValue(arguments))); return true; },
+            SetLicenseAgreement() { save('SetLicenseAgreement', 'licenseAgreement', flag(rawValue(arguments))); return true; },
+            SetCpuHighPerformanceMode() { settings.cpuHighPerformanceMode = flag(rawValue(arguments)); return true; },
+            SetErrorReportFlag() { settings.errorReportAgreement = flag(rawValue(arguments)); return true; },
+            SetMultiDownloadMode() { settings.multiDownloadMode = flag(rawValue(arguments)); return true; },
+            SetScreenMode() {
+              const raw = rawValue(arguments);
+              settings.screenMode = (raw === true || raw === 0 || raw === '0') ? '0' : '1';
+              return true;
+            },
+            SetFirstLoginSucceeded() { settings.firstLoginSucceeded = flag(rawValue(arguments)); return true; },
+            LauncherLogOut() { post('LauncherLogOut', arguments); return true; },
+            LauncherLogOut2() { post('LauncherLogOut', arguments); return true; }
           };
-          let target = null;
-          try { target = window.external; } catch (_) {}
-          if (!target || (typeof target !== 'object' && typeof target !== 'function')) {
-            target = bridge;
-            try { Object.defineProperty(window, 'external', {value: target, writable: false, configurable: false}); } catch (_) { try { window.external = target; } catch (_) {} }
-          } else {
-            Object.keys(bridge).forEach((key) => { try { target[key] = bridge[key]; } catch (_) {} });
+          const external = new Proxy(bridge, {
+            get(target, prop, receiver) {
+              if (typeof prop === 'symbol') return Reflect.get(target, prop, receiver);
+              const value = Reflect.get(target, prop, receiver);
+              if (typeof value === 'function') return value.bind(target);
+              if (value !== undefined) return value;
+              return (...args) => { post(String(prop), args); return true; };
+            },
+            has(target, prop) {
+              return true;
+            }
+          });
+          try {
+            Object.defineProperty(window, 'external', {value: external, writable: false, configurable: false});
+          } catch (_) {
+            try { window.external = external; } catch (_) {}
           }
           document.addEventListener('DOMContentLoaded', () => {
             document.querySelectorAll('#ch_logo2, #ch_logo3, #ch_logo4, .naverArea, .kakaoArea, .daumArea, .nexonArea').forEach((element) => { element.style.display = 'none'; });
           }, {once: true});
         })();
         """
+        .replacingOccurrences(of: "__XIVKR_SETTINGS_JSON__", with: settingsJSON)
     }
 
     private static func javascriptString(_ value: String) -> String {
@@ -804,6 +963,38 @@ final class WebLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NS
 
     private static func formatBytes(_ value: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, value), countStyle: .file)
+    }
+
+    /// Shape of a page callback. String values that look like a game session
+    /// are replaced with a length marker so the unified log never stores one.
+    private static func describeScriptArgs(_ args: [Any]) -> String {
+        let text = "[" + args.map(describeScriptValue).joined(separator: ", ") + "]"
+        guard text.count > 512 else { return text }
+        return String(text.prefix(512)) + "…"
+    }
+
+    private static func describeScriptValue(_ value: Any) -> String {
+        if value is NSNull { return "null" }
+        if let value = value as? String {
+            if isPlausibleToken(value) { return "<token len=\(value.count)>" }
+            let cleaned = String(value.unicodeScalars.filter { scalar in
+                scalar == "\n" || scalar == "\r" || scalar == "\t" || scalar.value >= 0x20
+            }.map(Character.init))
+            guard cleaned.count <= 80 else { return "<string len=\(value.count)>" }
+            return "\"\(cleaned)\""
+        }
+        if let value = value as? Bool { return value ? "true" : "false" }
+        if let value = value as? NSNumber { return value.stringValue }
+        if let value = value as? [String: Any] {
+            let body = value.keys.sorted().map { key in
+                "\(key): \(describeScriptValue(value[key] ?? NSNull()))"
+            }.joined(separator: ", ")
+            return "{\(body)}"
+        }
+        if let value = value as? [Any] {
+            return "[" + value.map(describeScriptValue).joined(separator: ", ") + "]"
+        }
+        return String(describing: type(of: value))
     }
 
     private static func isPlausibleToken(_ token: String) -> Bool {
